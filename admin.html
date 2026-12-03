@@ -318,7 +318,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
   .cred-block{padding:17px 16px}
 }
 </style>
-<link rel="stylesheet" href="premium.css?v=5">
+<link rel="stylesheet" href="premium.css?v=6">
 <link rel="stylesheet" href="guide.css?v=1">
 </head>
 <body class="admin-page">
@@ -575,7 +575,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="calendar-data.js"></script>
-<script src="shared.js?v=7.2.2"></script>
+<script src="shared.js?v=7.3.0"></script>
 <script>
 if(!window.TPS){
   document.body.innerHTML =
@@ -621,6 +621,7 @@ function enterAdmin(){
   el('#gate').classList.add('hide');
   el('#app').classList.remove('hide');
   boot();
+  T.syncPush('admin','秘書長');
 }
 el('#gPw').addEventListener('keydown', function(e){ if(e.key==='Enter') el('#gBtn').click(); });
 el('#dOut').onclick = function(){
@@ -633,6 +634,8 @@ function boot(){
   S.unsub.push(T.watchPendingLeaves(renderLeaves));
   S.unsub.push(T.watchPendingOvertime(renderOts));
   S.unsub.push(T.watchCancelRequests(renderCancels));
+  /* 「今天」卡片即時更新：以前只在登入時抓一次，核准完要重開後台才會出現 */
+  S.unsub.push(T.watchTodayLeaves(function(l){ S.todayLeaves = l; loadToday(); }));
   loadToday();
   T.loadCalendar()
    .then(function(){ checkCalendarReady(); return loadAccounts(); })   // 先抓一次，後面共用
@@ -822,7 +825,7 @@ function renderPush(){
     return;
   }
   btn.disabled = false;
-  T.pushStatus().then(function(p){
+  T.pushStatus('admin').then(function(p){
     st.innerHTML = p.on
       ? '手機通知<b>已開啟</b>。有新的請假或加班申請時會通知你。'
       : '手機通知目前<b>沒有開啟</b>。';
@@ -833,8 +836,8 @@ function renderPush(){
 }
 el('#pushBtn').onclick = function(){
   var btn = el('#pushBtn'); btn.disabled = true;
-  T.pushStatus().then(function(p){
-    if(p.on) return T.unsubscribePush().then(function(){ toast('已關閉','success'); });
+  T.pushStatus('admin').then(function(p){
+    if(p.on) return T.unsubscribePush('admin').then(function(){ toast('已關閉','success'); });
     return T.subscribePush('admin','秘書長').then(function(){
       toast('手機通知已開啟','success');
       return T.sendPush('admin','通知已開啟 🔔',
@@ -956,7 +959,8 @@ function loadToday(){
   var now = new Date();
   el('#todayDate').textContent = T.fmtDate(now) + ' ' +
     ['日','一','二','三','四','五','六'][now.getDay()];
-  (S.allLeaves && S.allLeaves.length
+  (S.todayLeaves ? Promise.resolve(S.todayLeaves)
+    : S.allLeaves && S.allLeaves.length
     ? Promise.resolve(S.allLeaves)
     : T.db.collection(T.COL.leave).get().then(function(sn){
         var a=[]; sn.forEach(function(d){ var o=d.data(); o.id=d.id; a.push(o); });
@@ -1034,6 +1038,7 @@ function badge(){
   var d = document.querySelector('.ditem[data-p="Rev"]');
   var old = d.querySelector('.badge'); if(old) old.remove();
   if(n){ var s = document.createElement('span'); s.className='badge'; s.textContent=n; d.appendChild(s); }
+  T.setIconBadge(n);   // App 圖示角標 = 待處理的件數
 }
 
 function renderLeaves(list){
@@ -1093,22 +1098,26 @@ function renderOts(list){
   var box = el('#oList');
   if(!list.length){ box.innerHTML = '<div class="empty">沒有待審的加班單。</div>'; return; }
   box.innerHTML = '';
-  /* 先算出每個人每個月已經有多少加班（含待審），審核時才知道會不會超過 46 */
-  (S.allOts ? Promise.resolve(S.allOts)
-            : T.db.collection(T.COL.overtime).get().then(function(sn){
-                var a=[]; sn.forEach(function(d){ var o=d.data(); o.id=d.id; a.push(o); }); 
-                S.allOts=a; return a; })
-  ).then(function(all){
+  /* 先算出每個人每個月已經有多少加班（含待審），審核時才知道會不會超過 46。
+     每次待審清單有變動就重抓：以前只抓一次，後來駁回或新送的單不會反映。
+     只算同一任期，換人接手後不會把前任的時數算進來。 */
+  T.db.collection(T.COL.overtime).get().then(function(sn){
+    var a=[]; sn.forEach(function(d){ var o=d.data(); o.id=d.id; a.push(o); });
+    S.allOts=a; return a;
+  }).then(function(all){
     var used = {};
     all.forEach(function(o){
       if(o.status !== 'approved' && o.status !== 'pending') return;
-      var k = o.email + '|' + (o.ym || T.ym(o.date));
+      var k = o.email + '|' + (o.term || 1) + '|' + (o.ym || T.ym(o.date));
       used[k] = T.roundHalf((used[k] || 0) + (o.hours || 0));
     });
     Array.prototype.forEach.call(document.querySelectorAll('[data-otsum]'), function(e){
       var k = e.dataset.otsum, h = parseFloat(e.dataset.oth) || 0;
       var tot = used[k] || 0;
       var over = tot > T.MONTHLY_OT_CAP;
+      /* 「本月逾 46 小時」標籤跟著即時數字走，不再用送出當下存的值 */
+      var flag = e.parentNode && e.parentNode.querySelector('[data-otflag]');
+      if(flag) flag.classList.toggle('hide', !over);
       e.innerHTML = '本月加班合計 <b>' + tot + '</b> / ' + T.MONTHLY_OT_CAP + ' 小時' +
         (over ? '　<span style="color:var(--bad)">已超過上限</span>' : '') +
         '（這筆 ' + h + ' 小時已計入）';
@@ -1119,12 +1128,12 @@ function renderOts(list){
     var d = document.createElement('div'); d.className = 'item';
     d.innerHTML = '<div class="itop"><span class="inm">' + esc(o.name) + '</span>' +
       '<span class="ity">加班</span>' +
-      (o.overCapWarning ? '<span class="flg">本月逾 46 小時</span>' : '') +
+      '<span class="flg' + (o.overCapWarning ? '' : ' hide') + '" data-otflag>本月逾 46 小時</span>' +
       '<span class="ih">' + o.hours + ' 小時</span></div>' +
       '<div class="im">' + T.fmtDate(o.date) + '　' + T.fmtTime(o.startAt) + ' – ' + T.fmtTime(o.endAt) + '</div>' +
       '<div class="im">送出 ' + T.fmtStamp(o.createdAt) + '</div>' +
       (o.reason ? '<div class="inn">事由：' + esc(o.reason) + '</div>' : '') +
-      '<div class="inn" data-otsum="' + esc(o.email) + '|' + esc(o.ym || '') +
+      '<div class="inn" data-otsum="' + esc(o.email) + '|' + (o.term || 1) + '|' + esc(o.ym || T.ym(o.date)) +
         '" data-oth="' + o.hours + '">計算中…</div>' +
       '<div class="bonus"><label class="sw2"><input type="checkbox" id="dp_' + o.id + '"' +
         (o.isWeekend ? ' checked' : '') + '>這是核派加班（補休加倍）</label></div>' +
@@ -1491,6 +1500,17 @@ function logCard(r){
   return h + '</div></div>';
 }
 
+
+/* App 從背景回來：跨日就更新「今天」，角標重新校正 */
+var LAST_DAY = new Date().toDateString();
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState !== 'visible' || !T.isAdmin()) return;
+  badge();
+  var today = new Date().toDateString();
+  if(today === LAST_DAY) return;
+  LAST_DAY = today;
+  loadToday();
+});
 </script>
 <script src="guide.js?v=1"></script>
 <script>

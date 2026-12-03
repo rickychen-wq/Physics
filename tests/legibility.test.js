@@ -7,7 +7,7 @@ const read = name => fs.readFileSync(path.join(root, name), 'utf8');
 const css = read('premium.css');
 
 for (const page of ['index.html', 'admin.html', 'stats.html']) {
-  assert.match(read(page), /premium\.css\?v=5/, `${page} must load the legibility theme`);
+  assert.match(read(page), /premium\.css\?v=(5|6)\b/, `${page} must load the legibility theme`);
 }
 
 assert.match(css, /v5 senior-friendly type and motion/);

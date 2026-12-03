@@ -869,3 +869,45 @@ button,.btn,[role="button"]{-webkit-tap-highlight-color:transparent;touch-action
   .ui-tap-glow,.tap-ripple{animation:none!important}
   .tap-ripple{display:none!important}
 }
+
+/* ===== v6 (2026-12) =====
+   1. 日期／時間欄：等寬字體在 18px 下太寬，窄手機會把「2026」切掉。
+      改用一般字體＋等寬數字，日期欄分到多一點寬度。
+   2. 檢視台分頁列：放不下時邊緣淡出，提示可以左右滑。 */
+input[type=date],input[type=time],input[type=datetime-local]{
+  font-family:var(--sans);
+  font-variant-numeric:tabular-nums;
+  letter-spacing:0;
+  padding-left:12px;
+  padding-right:10px;
+  min-width:0;
+}
+input[type=date]::-webkit-datetime-edit,
+input[type=time]::-webkit-datetime-edit{padding:0}
+input[type=date]::-webkit-calendar-picker-indicator,
+input[type=time]::-webkit-calendar-picker-indicator{margin-left:4px;padding:0;opacity:.7}
+.row2:has(> input[type=date] + input[type=time]){
+  grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);
+}
+
+.stats-page .nav.more-r{
+  -webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 46px),transparent 100%);
+          mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 46px),transparent 100%);
+}
+.stats-page .nav.more-l{
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 46px,#000 100%);
+          mask-image:linear-gradient(90deg,transparent 0,#000 46px,#000 100%);
+}
+.stats-page .nav.more-l.more-r{
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 46px,#000 calc(100% - 46px),transparent 100%);
+          mask-image:linear-gradient(90deg,transparent 0,#000 46px,#000 calc(100% - 46px),transparent 100%);
+}
+@media (max-width:380px){
+  input[type=date],input[type=time],input[type=datetime-local]{font-size:16.5px;padding-left:10px;padding-right:8px}
+  input[type=date]::-webkit-calendar-picker-indicator,
+  input[type=time]::-webkit-calendar-picker-indicator{margin-left:2px;width:14px}
+  .row2:has(> input[type=date] + input[type=time]){gap:8px}
+}
+@media (max-width:340px){
+  input[type=date],input[type=time],input[type=datetime-local]{font-size:15px;padding-left:8px;padding-right:6px}
+}

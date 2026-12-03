@@ -7,7 +7,7 @@
 window.TPS = (function () {
 'use strict';
 
-var SHARED_VERSION = '7.2.2';
+var SHARED_VERSION = '7.3.0';
 
 /* ---------- 0. Firebase ---------- */
 var firebaseConfig = {
@@ -419,6 +419,7 @@ function buildMe(email, acc) {
     hireDate: acc.hireDate || null, resignDate: acc.resignDate || null,
     active: acc.active !== false, term: acc.term || 1,
     guideEpoch: acc.guideEpoch || 0,
+    termStartAt: acc.termStartAt || null,
     isDefaultPw: acc.pwHash === hashPw(DEFAULT_PW)
   };
 }
@@ -717,49 +718,60 @@ function watchBalance(email, cb) {
 function checkCarryExpiry(email, now) {
   var em = normEmail(email);
   var at = now ? toDate(now) : new Date();
-  return getBalance(em).then(function (b) {
-    var patch = {}, settle = [], expiredA = 0, expiredC = 0;
+  var balRef = db.collection(COL.balances).doc(em);
+  /* 包成 transaction、結算紀錄用固定編號：
+     秘書長手機和電腦同時開後台時，只會有一邊真的歸零並寫入一筆結算，不會重複折算。 */
+  return db.runTransaction(function (tx) {
+    return tx.get(balRef).then(function (snap) {
+      var b = normalizeBal(snap.exists ? snap.data() : null);
+      var patch = {}, settle = [];
 
-    if ((b.annualCarry > 0) && b.annualCarryExpire) {
-      var ea = toDate(b.annualCarryExpire);
-      if (!isNaN(ea) && at > ea) {
-        expiredA = roundHalf(b.annualCarry);
-        patch.annualCarry = 0; patch.annualCarryExpire = null;
-        patch.annualRemaining = roundHalf(b.annualCurrent || 0);
-        patch.expiredAnnualHours = roundHalf((b.expiredAnnualHours || 0) + expiredA);
-        settle.push({ kind:'annual', hours:expiredA, expiredAt:ea });
+      if ((b.annualCarry > 0) && b.annualCarryExpire) {
+        var ea = toDate(b.annualCarryExpire);
+        if (!isNaN(ea) && at > ea) {
+          var xa = roundHalf(b.annualCarry);
+          patch.annualCarry = 0; patch.annualCarryExpire = null;
+          patch.annualRemaining = roundHalf(b.annualCurrent || 0);
+          patch.expiredAnnualHours = roundHalf((b.expiredAnnualHours || 0) + xa);
+          settle.push({ kind:'annual', hours:xa, expiredAt:ea });
+        }
       }
-    }
-    if ((b.compCarry > 0) && b.compCarryExpire) {
-      var ec = toDate(b.compCarryExpire);
-      if (!isNaN(ec) && at > ec) {
-        expiredC = roundHalf(b.compCarry);
-        patch.compCarry = 0; patch.compCarryExpire = null;
-        patch.compRemaining = roundHalf(b.compCurrent || 0);
-        patch.expiredCompHours = roundHalf((b.expiredCompHours || 0) + expiredC);
-        settle.push({ kind:'comp', hours:expiredC, expiredAt:ec });
+      if ((b.compCarry > 0) && b.compCarryExpire) {
+        var ec = toDate(b.compCarryExpire);
+        if (!isNaN(ec) && at > ec) {
+          var xc = roundHalf(b.compCarry);
+          patch.compCarry = 0; patch.compCarryExpire = null;
+          patch.compRemaining = roundHalf(b.compCurrent || 0);
+          patch.expiredCompHours = roundHalf((b.expiredCompHours || 0) + xc);
+          settle.push({ kind:'comp', hours:xc, expiredAt:ec });
+        }
       }
-    }
-    if (!settle.length) return { annual:0, comp:0 };
+      if (!settle.length) return [];
 
-    patch.updatedAt = serverTimestamp();
-    return setMerge(COL.balances, em, patch).then(function () {
-      return Promise.all(settle.map(function (x) {
-        return db.collection(COL.settlements).add({
+      patch.updatedAt = serverTimestamp();
+      tx.set(balRef, withKey(patch), { merge: true });
+      settle.forEach(function (x) {
+        var id = 'exp_' + em + '_' + x.kind + '_' + dateKey(x.expiredAt);
+        tx.set(db.collection(COL.settlements).doc(id), withKey({
           email: em, kind: x.kind, hours: x.hours,
           year: toDate(x.expiredAt).getFullYear(),
           expiredAt: TS.fromDate(toDate(x.expiredAt)),
           reason: '遞延期滿未休完，依規定折算薪資',
           paid: false, createdAt: serverTimestamp()
-        });
-      }));
-    }).then(function () {
-      var txt = settle.map(function (x) {
-        return (x.kind === 'annual' ? '特休' : '補休') + ' ' + x.hours + ' 小時';
-      }).join('、');
-      return pushNotice(em, '時數到期折算薪資',
-        '你遞延的 ' + txt + ' 已到期，依規定折算為薪資。詳情可詢問秘書長。');
-    }).then(function () { return { annual: expiredA, comp: expiredC }; });
+        }));
+      });
+      return settle;
+    });
+  }).then(function (settle) {
+    if (!settle.length) return { annual:0, comp:0 };
+    var res = { annual:0, comp:0 };
+    settle.forEach(function (x) { res[x.kind] = x.hours; });
+    var txt = settle.map(function (x) {
+      return (x.kind === 'annual' ? '特休' : '補休') + ' ' + x.hours + ' 小時';
+    }).join('、');
+    return pushNotice(em, '時數到期折算薪資',
+      '你遞延的 ' + txt + ' 已到期，依規定折算為薪資。詳情可詢問秘書長。')
+      .then(function () { return res; });
   });
 }
 
@@ -798,62 +810,68 @@ function markSettlementPaid(id, paid) {
 function autoGrantIfDue(email, now) {
   var em = normEmail(email);
   var at = now ? toDate(now) : new Date();
-  return Promise.all([getAccount(em), getBalance(em)]).then(function (r) {
-    var acc = r[0], b = r[1];
-    if (!acc || !acc.hireDate || acc.active === false) return { granted: false };
+  var accRef = db.collection(COL.accounts).doc(em);
+  var balRef = db.collection(COL.balances).doc(em);
+  /* 跟到期檢查一樣包成 transaction：兩台裝置同時開後台，也只會發一次、結算一次 */
+  return db.runTransaction(function (tx) {
+    return Promise.all([tx.get(accRef), tx.get(balRef)]).then(function (r) {
+      var acc = r[0].exists ? r[0].data() : null;
+      var b = normalizeBal(r[1].exists ? r[1].data() : null);
+      if (!acc || !acc.hireDate || acc.active === false) return null;
 
-    var h = toDate(acc.hireDate);
-    var days = annualLeaveDays(h, at);
-    if (days <= 0) return { granted: false };
+      var h = toDate(acc.hireDate);
+      var days = annualLeaveDays(h, at);
+      if (days <= 0) return null;
 
-    // 這次符合的是「第幾個週年」：用年資判斷發放的基準日
-    var anniv = new Date(h);
-    anniv.setMonth(h.getMonth() + 6);          // 滿半年那次
-    var mark = dateKey(anniv);
-    var yrs = at.getFullYear() - h.getFullYear();
-    for (var i = yrs; i >= 1; i--) {
-      var d = new Date(h); d.setFullYear(h.getFullYear() + i);
-      if (d <= at) { mark = dateKey(d); break; }
-    }
-    if (acc.lastGrantAnniv === mark) return { granted: false };
-    if (toDate(mark + 'T00:00:00') > at) return { granted: false };
+      // 這次符合的是「第幾個週年」：用年資判斷發放的基準日
+      var anniv = new Date(h);
+      anniv.setMonth(h.getMonth() + 6);          // 滿半年那次
+      var mark = dateKey(anniv);
+      var yrs = at.getFullYear() - h.getFullYear();
+      for (var i = yrs; i >= 1; i--) {
+        var d = new Date(h); d.setFullYear(h.getFullYear() + i);
+        if (d <= at) { mark = dateKey(d); break; }
+      }
+      if (acc.lastGrantAnniv === mark) return null;
+      if (toDate(mark + 'T00:00:00') > at) return null;
 
-    var newHours = roundHalf(days * HOURS_PER_DAY);
-    var carry    = roundHalf(b.annualCurrent || 0);
-    var mustPay  = roundHalf(b.annualCarry || 0);   // 上一批遞延還沒用完 → 折算薪資
-    var expire   = new Date(at.getFullYear(), 11, 31, 23, 59, 59);
+      var newHours = roundHalf(days * HOURS_PER_DAY);
+      var carry    = roundHalf(b.annualCurrent || 0);
+      var mustPay  = roundHalf(b.annualCarry || 0);   // 上一批遞延還沒用完 → 折算薪資
+      var expire   = new Date(at.getFullYear(), 11, 31, 23, 59, 59);
 
-    var jobs = [];
-    if (mustPay > 0) {
-      jobs.push(db.collection(COL.settlements).add({
-        email: em, kind:'annual', hours: mustPay, year: at.getFullYear(),
-        expiredAt: TS.fromDate(at), paid: false,
-        reason: '新年度發放時，前一批遞延特休尚未休完，依規定折算薪資',
-        createdAt: serverTimestamp()
-      }));
-    }
-    jobs.push(setMerge(COL.balances, em, {
-      annualCarry: carry,
-      annualCarryExpire: carry > 0 ? TS.fromDate(expire) : null,
-      annualCurrent: newHours,
-      annualRemaining: roundHalf(carry + newHours),
-      annualUsedYTD: 0,
-      expiredAnnualHours: roundHalf((b.expiredAnnualHours || 0) + mustPay),
-      updatedAt: serverTimestamp()
-    }));
-    jobs.push(upsertAccount(em, { lastGrantAnniv: mark }));
-
-    return Promise.all(jobs).then(function () {
-      return pushNotice(em, '特休已更新',
-        '你的年資已滿，本年度特休 ' + newHours + ' 小時已發放。' +
-        (carry > 0 ? '去年沒休完的 ' + carry + ' 小時已遞延，' + fmtDate(expire) + ' 前要用完。' : '') +
-        (mustPay > 0 ? '另有 ' + mustPay + ' 小時遞延到期，已折算薪資。' : ''), 'grant');
+      if (mustPay > 0) {
+        tx.set(db.collection(COL.settlements).doc('grant_' + em + '_' + mark), withKey({
+          email: em, kind:'annual', hours: mustPay, year: at.getFullYear(),
+          expiredAt: TS.fromDate(at), paid: false,
+          reason: '新年度發放時，前一批遞延特休尚未休完，依規定折算薪資',
+          createdAt: serverTimestamp()
+        }));
+      }
+      tx.set(balRef, withKey({
+        annualCarry: carry,
+        annualCarryExpire: carry > 0 ? TS.fromDate(expire) : null,
+        annualCurrent: newHours,
+        annualRemaining: roundHalf(carry + newHours),
+        annualUsedYTD: 0,
+        expiredAnnualHours: roundHalf((b.expiredAnnualHours || 0) + mustPay),
+        updatedAt: serverTimestamp()
+      }), { merge: true });
+      tx.set(accRef, withKey({ lastGrantAnniv: mark, updatedAt: serverTimestamp() }), { merge: true });
+      return { newHours: newHours, carry: carry, mustPay: mustPay, expire: expire, mark: mark,
+               before: { current: b.annualCurrent, carry: b.annualCarry } };
+    });
+  }).then(function (g) {
+    if (!g) return { granted: false };
+    return pushNotice(em, '特休已更新',
+      '你的年資已滿，本年度特休 ' + g.newHours + ' 小時已發放。' +
+      (g.carry > 0 ? '去年沒休完的 ' + g.carry + ' 小時已遞延，' + fmtDate(g.expire) + ' 前要用完。' : '') +
+      (g.mustPay > 0 ? '另有 ' + g.mustPay + ' 小時遞延到期，已折算薪資。' : ''), 'grant')
+    .then(function () {
+      return writeAudit('balance.autoGrant', em, g.before,
+        { granted: g.newHours, carried: g.carry, mustPayHours: g.mustPay, anniv: g.mark });
     }).then(function () {
-      return writeAudit('balance.autoGrant', em,
-        { current: b.annualCurrent, carry: b.annualCarry },
-        { granted: newHours, carried: carry, mustPayHours: mustPay, anniv: mark });
-    }).then(function () {
-      return { granted: true, hours: newHours, carried: carry, mustPayHours: mustPay, anniv: mark };
+      return { granted: true, hours: g.newHours, carried: g.carry, mustPayHours: g.mustPay, anniv: g.mark };
     });
   }).catch(function (e) { console.warn('[TPS] 自動發特休失敗', e); return { granted: false }; });
 }
@@ -894,11 +912,14 @@ function grantAnnual(email, newHours, carryExpire) {
 /* ---------- 7. 請假 ---------- */
 
 /** 抓某人某年所有已核准／待審核的假單，用來算上限 */
-function myLeavesForLimit(email) {
+/* 同一個職位信箱換人後，前任的紀錄不能算進新任的上限 */
+function sameTerm(x, term) { return !term || (x.term || 1) === term; }
+
+function myLeavesForLimit(email, term) {
   return db.collection(COL.leave).where('email', '==', normEmail(email)).get()
     .then(function (snap) {
       return snapList(snap).filter(function (x) {
-        return x.status === STATUS.PENDING || x.status === STATUS.APPROVED;
+        return sameTerm(x, term) && (x.status === STATUS.PENDING || x.status === STATUS.APPROVED);
       });
     }).catch(function () { return []; });
 }
@@ -957,6 +978,21 @@ function proxyCandidates() {
     });
   });
 }
+/**
+ * 等通知送完再回報成功，最多等 ms 毫秒。
+ * 以前是畫面先顯示「已送出」、通知在背景慢慢送；手機一送出就把 App 滑掉，
+ * 通知可能根本沒發出去，秘書長或同事就收不到。超過時間仍會在背景繼續送。
+ */
+function settleSoon(jobs, ms) {
+  var all = Promise.all((jobs || []).map(function (p) {
+    return Promise.resolve(p).catch(function (e) { console.warn('[TPS] 通知', e); });
+  }));
+  return Promise.race([all, new Promise(function (r) { setTimeout(r, ms || 4000); })]);
+}
+function dateRange(s, e) {
+  return fmtDate(s) + (fmtDate(s) !== fmtDate(e) ? ' – ' + fmtDate(e) : '');
+}
+
 function submitLeave(o) {
   var u = currentUser();
   if (!u) return Promise.reject(new Error('尚未登入'));
@@ -982,7 +1018,7 @@ function submitLeave(o) {
   if (needsProxy && proxyEmail === u.email)
     return Promise.reject(new Error('不能選自己當代理人'));
 
-  return myLeavesForLimit(u.email)
+  return myLeavesForLimit(u.email, u.term || 1)
     .then(function (mine) {
       var bad = checkLeaveLimit(mine, o.type, s, h, null, e);
       if (bad) throw new Error(bad);
@@ -1012,24 +1048,24 @@ function submitLeave(o) {
       });
     })
     .then(function (ref) {
-      writeAudit('leave.submit', ref.id, null, { type: o.type, hours: h });
-      pushNotice('admin', '有新的請假申請',
+      var jobs = [];
+      jobs.push(writeAudit('leave.submit', ref.id, null, { type: o.type, hours: h }));
+      jobs.push(pushNotice('admin', '有新的請假申請',
         u.name + ' 申請 ' + leaveTypeLabel(o.type) + ' ' + h + ' 小時（' +
-        fmtDate(s) + '）', 'leave');
+        fmtDate(s) + '）', 'leave'));
       /* 檢視者只知道誰要請假、哪一天，不揭露假別與時數 */
-      pushNotice('stats', '有新的請假申請',
-        u.name + ' 申請請假 ' + fmtDate(s) +
-        (fmtDate(s) !== fmtDate(e) ? ' – ' + fmtDate(e) : ''), 'leave');
-      pushNoticeToActiveStaff('有同事提出請假',
-        u.name + ' ' + fmtDate(s) + (fmtDate(s) !== fmtDate(e) ? ' – ' + fmtDate(e) : '') +
-        ' 的請假正在等待審核。', 'office-leave', [u.email, needsProxy ? proxyEmail : '']);
+      jobs.push(pushNotice('stats', '有新的請假申請',
+        u.name + ' 申請請假 ' + dateRange(s, e), 'leave'));
+      jobs.push(pushNoticeToActiveStaff('有同事提出請假',
+        u.name + ' ' + dateRange(s, e) +
+        ' 的請假正在等待審核。', 'office-leave', [u.email, needsProxy ? proxyEmail : '']));
       if (needsProxy) {
-        pushNotice(proxyEmail, '有一張假單需要你確認代理',
+        jobs.push(pushNotice(proxyEmail, '有一張假單需要你確認代理',
           u.name + ' 申請 ' + leaveTypeLabel(o.type) + ' ' + h + ' 小時（' +
           fmtDate(s) + ' – ' + fmtDate(e) + '），指定你為職務代理人。' +
-          '請到「通知」頁確認或駁回。', 'proxy');
+          '請到「通知」頁確認或駁回。', 'proxy'));
       }
-      return ref.id;
+      return settleSoon(jobs).then(function () { return ref.id; });
     });
 }
 
@@ -1137,24 +1173,22 @@ function reviewLeave(leaveId, decision, adminNote) {
       });
     });
   }).then(function () {
-    writeAudit('leave.review', leaveId, null, { decision: decision, adminNote: adminNote || '' });
+    var audit = writeAudit('leave.review', leaveId, null, { decision: decision, adminNote: adminNote || '' });
     return db.collection(COL.leave).doc(leaveId).get().then(function (sn) {
-      if (!sn.exists) return;
+      if (!sn.exists) return audit;
       var L = sn.data();
-      pushNotice(L.email,
+      return settleSoon([audit, pushNotice(L.email,
         decision === STATUS.APPROVED ? '請假已核准' : '請假被駁回',
         leaveTypeLabel(L.type) + ' ' + L.hours + ' 小時（' + fmtDate(L.startAt) + '）' +
         (decision === STATUS.APPROVED ? ' 已核准。' : ' 沒有通過。') +
-        (adminNote ? '　' + adminNote : ''), 'result');
+        (adminNote ? '　' + adminNote : ''), 'result'),
       pushNotice('stats',
         decision === STATUS.APPROVED ? '請假已核准' : '請假被駁回',
-        L.name + ' ' + fmtDate(L.startAt) +
-        (fmtDate(L.startAt) !== fmtDate(L.endAt) ? ' – ' + fmtDate(L.endAt) : '') +
-        ' 的請假' + (decision === STATUS.APPROVED ? '已核准。' : '被駁回。'), 'result');
+        L.name + ' ' + dateRange(L.startAt, L.endAt) +
+        ' 的請假' + (decision === STATUS.APPROVED ? '已核准。' : '被駁回。'), 'result'),
       pushNoticeToActiveStaff(decision === STATUS.APPROVED ? '同事請假已核准' : '同事請假未核准',
-        L.name + ' ' + fmtDate(L.startAt) +
-        (fmtDate(L.startAt) !== fmtDate(L.endAt) ? ' – ' + fmtDate(L.endAt) : '') +
-        ' 的請假' + (decision === STATUS.APPROVED ? '已核准。' : '未核准。'), 'office-result', [L.email]);
+        L.name + ' ' + dateRange(L.startAt, L.endAt) +
+        ' 的請假' + (decision === STATUS.APPROVED ? '已核准。' : '未核准。'), 'office-result', [L.email])]);
     });
   });
 }
@@ -1163,10 +1197,12 @@ function cancelLeave(leaveId, reason) {
   var u = currentUser();
   if (!u) return Promise.reject(new Error('尚未登入'));
   var ref = db.collection(COL.leave).doc(leaveId);
+  var before = null;
   return db.runTransaction(function (tx) {
     return tx.get(ref).then(function (sn) {
       if (!sn.exists) throw new Error('假單不存在');
       var L = sn.data();
+      before = L;
       var mine = L.email === u.email;
       if (!isAdmin() && !(mine && L.status === STATUS.PENDING))
         throw new Error('沒有權限撤銷這張假單');
@@ -1198,7 +1234,21 @@ function cancelLeave(leaveId, reason) {
         }), { merge: true });
       });
     });
-  }).then(function () { writeAudit('leave.cancel', leaveId, null, { reason: reason || '' }); });
+  }).then(function () {
+    var jobs = [writeAudit('leave.cancel', leaveId, null, { reason: reason || '' })];
+    /* 秘書自己撤回待審的假單：秘書長、檢視者、同事之前都收過「有人請假」，要讓他們知道取消了 */
+    if (before && before.status === STATUS.PENDING && before.email === u.email) {
+      jobs.push(pushNotice('admin', '請假申請已撤回',
+        before.name + ' 撤回了 ' + leaveTypeLabel(before.type) + ' ' + before.hours + ' 小時（' +
+        dateRange(before.startAt, before.endAt) + '）的申請。', 'leave-cancel'));
+      jobs.push(pushNotice('stats', '請假申請已撤回',
+        before.name + ' ' + dateRange(before.startAt, before.endAt) + ' 的請假已撤回。', 'leave-cancel'));
+      jobs.push(pushNoticeToActiveStaff('同事撤回請假',
+        before.name + ' ' + dateRange(before.startAt, before.endAt) + ' 的請假已撤回。',
+        'office-cancel', [before.email]));
+    }
+    return settleSoon(jobs);
+  });
 }
 
 /**
@@ -1227,7 +1277,7 @@ function editMyPendingLeave(leaveId, patch) {
     var def = leaveTypeDef(type);
     if (!def) throw new Error('假別不存在');
 
-    return myLeavesForLimit(u.email).then(function (mine) {
+    return myLeavesForLimit(u.email, u.term || 1).then(function (mine) {
       var bad = checkLeaveLimit(mine, type, st, h, leaveId, en);
       if (bad) throw new Error(bad);
       var a = def.deducts === 'annual' ? h : 0;
@@ -1247,8 +1297,20 @@ function editMyPendingLeave(leaveId, patch) {
         }, { merge: true });
       });
     }).then(function () {
-      return writeAudit('leave.editOwn', leaveId, { hours: L.hours, type: L.type },
-        { hours: h, type: type });
+      var jobs = [writeAudit('leave.editOwn', leaveId, { hours: L.hours, type: L.type },
+        { hours: h, type: type })];
+      var moved = dateKey(L.startAt) !== dateKey(st) || dateKey(L.endAt) !== dateKey(en);
+      jobs.push(pushNotice('admin', '假單已修改',
+        L.name + ' 把待審的假單改成 ' + leaveTypeLabel(type) + ' ' + h + ' 小時（' +
+        dateRange(st, en) + '）。', 'leave-edit'));
+      if (moved) {
+        jobs.push(pushNotice('stats', '請假日期已修改',
+          L.name + ' 的請假改為 ' + dateRange(st, en) + '。', 'leave-edit'));
+        jobs.push(pushNoticeToActiveStaff('同事請假日期修改',
+          L.name + ' 的請假改為 ' + dateRange(st, en) + '，正在等待審核。',
+          'office-leave', [L.email, L.proxyEmail || '']));
+      }
+      return settleSoon(jobs);
     });
   });
 }
@@ -1271,9 +1333,15 @@ function requestCancel(leaveId, reason) {
     return ref.set({
       cancelRequest: 'waiting', cancelReason: r,
       cancelRequestedAt: serverTimestamp(), updatedAt: serverTimestamp()
-    }, { merge: true });
-  }).then(function () {
-    return writeAudit('leave.requestCancel', leaveId, null, { reason: r });
+    }, { merge: true }).then(function () { return L; });
+  }).then(function (L) {
+    /* 以前送出撤銷申請不會通知秘書長，要等他自己打開後台才看得到 */
+    return settleSoon([
+      writeAudit('leave.requestCancel', leaveId, null, { reason: r }),
+      pushNotice('admin', '有撤銷申請',
+        L.name + ' 申請撤銷已核准的 ' + leaveTypeLabel(L.type) + ' ' + L.hours + ' 小時（' +
+        dateRange(L.startAt, L.endAt) + '）。原因：' + r, 'cancel-request')
+    ]);
   });
 }
 
@@ -1303,8 +1371,16 @@ function reviewCancelRequest(leaveId, approve, note) {
         });
       })
       .then(function () {
-        return pushNotice(L.email, '撤銷申請已同意',
-          fmtDate(L.startAt) + ' 的' + leaveTypeLabel(L.type) + ' 已撤銷，時數已退回。', 'info');
+        return settleSoon([
+          pushNotice(L.email, '撤銷申請已同意',
+            fmtDate(L.startAt) + ' 的' + leaveTypeLabel(L.type) + ' 已撤銷，時數已退回。', 'info'),
+          /* 檢視者和同事之前收過「已核准」，撤銷後也要讓他們知道這天其實有上班 */
+          pushNotice('stats', '請假已撤銷',
+            L.name + ' ' + dateRange(L.startAt, L.endAt) + ' 的請假已撤銷。', 'result'),
+          pushNoticeToActiveStaff('同事請假已撤銷',
+            L.name + ' ' + dateRange(L.startAt, L.endAt) + ' 的請假已撤銷。',
+            'office-cancel', [L.email])
+        ]);
       });
   }).then(function () {
     return writeAudit('leave.reviewCancel', leaveId, null, { approve: !!approve, note: note || '' });
@@ -1363,10 +1439,10 @@ function submitOvertime(o) {
     return Promise.reject(new Error('加班事由至少要寫 ' + OT_REASON_MIN +
       ' 個字，目前只有 ' + reason.length + ' 個字。請具體說明處理什麼工作。'));
   var month = ym(o.date);
-  return dayOvertimeHours(u.email, dateKey(o.date)).then(function (sameDay) {
+  return dayOvertimeHours(u.email, dateKey(o.date), u.term || 1).then(function (sameDay) {
     var bad = validateOvertime(h, o.date, sameDay);
     if (bad) throw new Error(bad);
-    return monthlyOvertimeHours(u.email, month);
+    return monthlyOvertimeHours(u.email, month, u.term || 1);
   }).then(function (used) {
     var over = used + h > MONTHLY_OT_CAP;
     return db.collection(COL.overtime).add({
@@ -1381,27 +1457,31 @@ function submitOvertime(o) {
       status: STATUS.PENDING, reviewedBy: null, reviewedAt: null, adminNote: '',
       createdAt: serverTimestamp(), updatedAt: serverTimestamp()
     }).then(function (ref) {
-      writeAudit('overtime.submit', ref.id, null, { hours: h });
-      pushNotice('admin', '有新的加班申請',
-        u.name + ' 申請加班 ' + h + ' 小時（' + fmtDate(o.date) + '）' +
-        (over ? '　本月已超過 46 小時' : ''), 'overtime');
-      pushNotice('stats', '有新的加班申請',
-        u.name + ' 申請加班 ' + fmtDate(o.date), 'overtime');
-      pushNoticeToActiveStaff('有同事提出加班',
-        u.name + ' ' + fmtDate(o.date) + ' 的加班正在等待審核。',
-        'office-overtime', [u.email]);
-      return { id: ref.id, overCapWarning: over, monthlyUsed: used + h };
+      return settleSoon([
+        writeAudit('overtime.submit', ref.id, null, { hours: h }),
+        pushNotice('admin', '有新的加班申請',
+          u.name + ' 申請加班 ' + h + ' 小時（' + fmtDate(o.date) + '）' +
+          (over ? '　本月已超過 46 小時' : ''), 'overtime'),
+        pushNotice('stats', '有新的加班申請',
+          u.name + ' 申請加班 ' + fmtDate(o.date), 'overtime'),
+        pushNoticeToActiveStaff('有同事提出加班',
+          u.name + ' ' + fmtDate(o.date) + ' 的加班正在等待審核。',
+          'office-overtime', [u.email])
+      ]).then(function () {
+        return { id: ref.id, overCapWarning: over, monthlyUsed: used + h };
+      });
     });
   });
 }
 
 /** 同一天已經送出／核准的加班時數 */
-function dayOvertimeHours(email, dk) {
+function dayOvertimeHours(email, dk, term) {
   return db.collection(COL.overtime).where('email', '==', normEmail(email)).get()
     .then(function (snap) {
       var sum = 0;
       snap.forEach(function (d) {
         var o = d.data();
+        if (!sameTerm(o, term)) return;
         if ((o.dateKey || dateKey(o.date)) !== dk) return;
         if (o.status === STATUS.PENDING || o.status === STATUS.APPROVED) sum += (o.hours || 0);
       });
@@ -1447,33 +1527,34 @@ function reviewOvertime(otId, decision, adminNote, opt) {
       });
     });
   }).then(function () {
-    writeAudit('overtime.review', otId, null, { decision: decision, adminNote: adminNote || '' });
+    var audit = writeAudit('overtime.review', otId, null, { decision: decision, adminNote: adminNote || '' });
     return db.collection(COL.overtime).doc(otId).get().then(function (sn) {
-      if (!sn.exists) return;
+      if (!sn.exists) return audit;
       var O = sn.data();
-      pushNotice(O.email,
+      return settleSoon([audit, pushNotice(O.email,
         decision === STATUS.APPROVED ? '加班已核准' : '加班被駁回',
         fmtDate(O.date) + ' 加班 ' + O.hours + ' 小時' +
         (decision === STATUS.APPROVED
           ? '，補休增加 ' + roundHalf(O.hours + (O.bonusHours || 0)) + ' 小時。'
-          : ' 沒有通過。') + (adminNote ? '　' + adminNote : ''), 'result');
+          : ' 沒有通過。') + (adminNote ? '　' + adminNote : ''), 'result'),
       pushNotice('stats',
         decision === STATUS.APPROVED ? '加班已核准' : '加班被駁回',
         O.name + ' ' + fmtDate(O.date) + ' 的加班' +
-        (decision === STATUS.APPROVED ? '已核准。' : '被駁回。'), 'result');
+        (decision === STATUS.APPROVED ? '已核准。' : '被駁回。'), 'result'),
       pushNoticeToActiveStaff(decision === STATUS.APPROVED ? '同事加班已核准' : '同事加班未核准',
         O.name + ' ' + fmtDate(O.date) + ' 的加班' +
-        (decision === STATUS.APPROVED ? '已核准。' : '未核准。'), 'office-result', [O.email]);
+        (decision === STATUS.APPROVED ? '已核准。' : '未核准。'), 'office-result', [O.email])]);
     });
   });
 }
 
-function monthlyOvertimeHours(email, month) {
+function monthlyOvertimeHours(email, month, term) {
   return db.collection(COL.overtime).where('email', '==', normEmail(email)).get()
     .then(function (snap) {
       var sum = 0;
       snap.forEach(function (d) {
         var o = d.data();
+        if (!sameTerm(o, term)) return;
         if (o.ym !== month) return;
         if (o.status === STATUS.PENDING || o.status === STATUS.APPROVED) sum += (o.hours || 0);
       });
@@ -1822,37 +1903,154 @@ function subscribePush(scope, label) {
       });
     })
     .then(function (sub) {
-      var j = sub.toJSON();
-      var id = sha256(j.endpoint).slice(0, 24);     // 同一台裝置不會重複建立
-      return setMerge(COL.push, id, {
-        scope: normEmail(scope), endpoint: j.endpoint, keys: j.keys,
-        label: label || '', at: serverTimestamp()
-      }).then(function () { return id; });
+      return savePushDoc(sub, scope, label).then(function (id) {
+        setPushFlag(scope, true);
+        return id;
+      });
     });
 }
 
-/** 關閉這台裝置的推播 */
-function unsubscribePush() {
-  if (!('serviceWorker' in navigator)) return Promise.resolve();
-  return navigator.serviceWorker.ready.then(function (reg) {
+/* ---- 一台裝置可以同時是好幾個身分（例如同一支 Android 同時裝後台和檢視台）----
+   舊版一台裝置只存一筆（id = endpoint 的雜湊），後開的身分會蓋掉先開的，
+   先開的那個就默默收不到通知。新版改成「裝置 + 身分」各一筆。 */
+function pushDocId(endpoint, scope) { return sha256(endpoint + '|' + normEmail(scope)).slice(0, 24); }
+function legacyPushId(endpoint)     { return sha256(endpoint).slice(0, 24); }
+
+/* 記住「這台裝置的這個身分有開通知」。秘書要連任期一起記，
+   換人接手後舊手機重新登入也不會自動接上新任的通知。 */
+function pushFlagKey(scope) {
+  var sc = normEmail(scope);
+  if (sc !== 'admin' && sc !== 'stats') sc += '|' + ((_me && _me.term) || 1);
+  return 'tps.push.' + sc;
+}
+function setPushFlag(scope, on) {
+  try { on ? localStorage.setItem(pushFlagKey(scope), '1') : localStorage.removeItem(pushFlagKey(scope)); }
+  catch (e) {}
+}
+function getPushFlag(scope) {
+  try { return localStorage.getItem(pushFlagKey(scope)) === '1'; } catch (e) { return false; }
+}
+
+function savePushDoc(sub, scope, label) {
+  var j = sub.toJSON();
+  var sc = normEmail(scope);
+  var id = pushDocId(j.endpoint, sc);
+  var legacy = legacyPushId(j.endpoint);
+  return setMerge(COL.push, id, {
+    scope: sc, endpoint: j.endpoint, keys: j.keys,
+    label: label || '', at: serverTimestamp()
+  }).then(function () {
+    /* 舊格式的同一身分要刪掉，不然同一台會收到兩次 */
+    return db.collection(COL.push).doc(legacy).get().then(function (snap) {
+      if (snap.exists && normEmail(snap.data().scope) === sc)
+        return db.collection(COL.push).doc(legacy).delete();
+    }).catch(function () {});
+  }).then(function () { return id; });
+}
+
+function currentSub() {
+  if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+  return navigator.serviceWorker.getRegistration().then(function (reg) {
+    if (!reg || !reg.pushManager) return null;
     return reg.pushManager.getSubscription();
-  }).then(function (sub) {
+  }).catch(function () { return null; });
+}
+
+/** 關閉這台裝置「這個身分」的推播；其他身分還開著的話，裝置訂閱保留 */
+function unsubscribePush(scope) {
+  return currentSub().then(function (sub) {
     if (!sub) return null;
-    var id = sha256(sub.toJSON().endpoint).slice(0, 24);
-    return db.collection(COL.push).doc(id).delete()
-      .then(function () { return sub.unsubscribe(); });
+    var ep = sub.toJSON().endpoint;
+    var jobs = [];
+    if (scope) {
+      var sc = normEmail(scope);
+      setPushFlag(sc, false);
+      jobs.push(db.collection(COL.push).doc(pushDocId(ep, sc)).delete());
+      jobs.push(db.collection(COL.push).doc(legacyPushId(ep)).get().then(function (snap) {
+        if (snap.exists && normEmail(snap.data().scope) === sc) return snap.ref.delete();
+      }));
+    } else {
+      jobs.push(db.collection(COL.push).doc(legacyPushId(ep)).delete());
+    }
+    return Promise.all(jobs).then(function () {
+      if (!scope) return sub.unsubscribe();
+      /* 這台還有別的身分在用就不要真的退訂 */
+      return db.collection(COL.push).where('endpoint', '==', ep).get().then(function (snap) {
+        if (snap.empty) return sub.unsubscribe();
+      });
+    });
   }).catch(function (e) { console.warn('[TPS] 取消訂閱', e); });
 }
 
-/** 這台裝置目前有沒有訂閱 */
-function pushStatus() {
-  if (!('serviceWorker' in navigator)) return Promise.resolve({ on:false });
-  return navigator.serviceWorker.getRegistration().then(function (reg) {
-    if (!reg) return { on:false };
-    return reg.pushManager.getSubscription().then(function (sub) {
-      return { on: !!sub };
+/** 這台裝置的「這個身分」目前有沒有開通知 */
+function pushStatus(scope) {
+  return currentSub().then(function (sub) {
+    if (!sub) return { on:false };
+    if (!scope) return { on:true };
+    var ep = sub.toJSON().endpoint, sc = normEmail(scope);
+    return db.collection(COL.push).doc(pushDocId(ep, sc)).get().then(function (snap) {
+      if (snap.exists) return { on:true };
+      return db.collection(COL.push).doc(legacyPushId(ep)).get().then(function (old) {
+        return { on: old.exists && normEmail(old.data().scope) === sc };
+      });
     });
   }).catch(function () { return { on:false }; });
+}
+
+/**
+ * 每次打開 App 時呼叫：把這台裝置的訂閱跟資料庫對齊。
+ * ─ 舊格式的訂閱 → 轉成新格式（使用者不用重開通知）
+ * ─ 手機系統換掉訂閱、或資料庫那筆被清掉 → 自動補回
+ * 只在使用者之前自己開過通知、而且通知權限還在的情況下才會動作。
+ */
+function syncPush(scope, label) {
+  var sc = normEmail(scope);
+  if (!sc || typeof Notification === 'undefined' || Notification.permission !== 'granted')
+    return Promise.resolve(false);
+  return currentSub().then(function (sub) {
+    var ep = sub && sub.toJSON().endpoint;
+    var migrate = !ep ? Promise.resolve(false)
+      : db.collection(COL.push).doc(legacyPushId(ep)).get().then(function (old) {
+          if (old.exists && normEmail(old.data().scope) === sc) { setPushFlag(sc, true); return true; }
+          return false;
+        });
+    return migrate.then(function () {
+      if (!getPushFlag(sc)) return false;
+      var ready = sub ? Promise.resolve(sub)
+        : navigator.serviceWorker.ready.then(function (reg) {
+            return reg.pushManager.subscribe({
+              userVisibleOnly: true, applicationServerKey: b64uToU8(VAPID_PUBLIC_KEY)
+            });
+          });
+      return ready.then(function (s) {
+        var id = pushDocId(s.toJSON().endpoint, sc);
+        return db.collection(COL.push).doc(id).get().then(function (snap) {
+          var cur = snap.exists ? snap.data() : null;
+          if (cur && cur.keys) return true;
+          return savePushDoc(s, sc, label).then(function () { return true; });
+        });
+      });
+    });
+  }).catch(function (e) { console.warn('[TPS] 通知同步', e); return false; });
+}
+
+/* ---------- App 圖示未讀角標 ----------
+   iPhone（主畫面 App、iOS 16.4+）會顯示數字；Android 由系統依未讀通知自動顯示圓點。
+   Service Worker 收到推播時會 +1，打開 App 後由頁面用正確數字校正。 */
+var BADGE_CACHE = 'tps-badge', BADGE_URL = './__tps_badge__';
+function setIconBadge(n) {
+  var count = Math.max(0, Math.floor(Number(n) || 0));
+  try {
+    if (navigator.setAppBadge) {
+      (count ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(function () {});
+    }
+  } catch (e) {}
+  try {
+    if (window.caches) caches.open(BADGE_CACHE).then(function (c) {
+      return c.put(BADGE_URL, new Response(String(count)));
+    }).catch(function () {});
+  } catch (e) {}
+  return count;
 }
 
 function getSubs(scope) {
@@ -1866,7 +2064,11 @@ function getSubs(scope) {
  * 送推播。絕不 throw —— 推播失敗不可以害到請假流程失敗。
  */
 function sendPush(scope, title, body, url, tag) {
-  return getSubs(scope).then(function (subs) {
+  return getSubs(scope).then(function (all) {
+    /* 舊格式轉新格式的過渡期，同一台裝置可能有兩筆，同一個 endpoint 只送一次 */
+    var seen = {}, subs = all.filter(function (s) {
+      if (seen[s.endpoint]) return false; seen[s.endpoint] = true; return true;
+    });
     if (!subs.length) return { ok:false, skipped:true };
     return fetch(PUSH_ENDPOINT, {
       method: 'POST',
@@ -1898,9 +2100,13 @@ function pushNotice(email, title, body, kind) {
   return db.collection(COL.notices).add({
     email: em, title: title, body: body || '',
     kind: kind || 'info', read: false, createdAt: serverTimestamp()
-  }).then(function () {
+  }).then(function (ref) {
     var url = (em === 'admin') ? 'admin.html' : (em === 'stats' ? 'stats.html' : 'index.html');
-    sendPush(em, title, body || '', url, kind || 'tps');
+    /* 同事動態（office-*）同類合併避免洗版；假單、審核、代理這些每則各自顯示，
+       不然連續兩張假單，手機上只會剩最後一則。 */
+    var k = kind || 'tps';
+    var tag = /^office-/.test(k) ? k : k + '-' + ((ref && ref.id) || Date.now());
+    return sendPush(em, title, body || '', url, tag);
   }).catch(function (e) { console.warn('[TPS] 通知寫入失敗', e); });
 }
 
@@ -1928,8 +2134,14 @@ function watchScopeNotices(scope, cb) {
 }
 function watchMyNotices(cb) {
   var u = currentUser();
+  /* 換人接手後，新任只看到自己到職之後的通知；前任的通知留在資料庫不刪 */
+  var since = (u.term || 1) > 1 && u.termStartAt ? ms(u.termStartAt) : 0;
   return db.collection(COL.notices).where('email', '==', u.email)
-    .onSnapshot(function (s) { cb(snapList(s).sort(byNewest)); }, function (e) { _onError(e); });
+    .onSnapshot(function (s) {
+      cb(snapList(s).filter(function (n) {
+        return !since || !n.createdAt || ms(n.createdAt) >= since;
+      }).sort(byNewest));
+    }, function (e) { _onError(e); });
 }
 function markNoticeRead(id) {
   return setMerge(COL.notices, id, { read: true, readAt: serverTimestamp() });
@@ -2227,11 +2439,11 @@ return {
   isWorkingDay: isWorkingDay, listCalendar: listCalendar,
   setCalendarDay: setCalendarDay, deleteCalendarDay: deleteCalendarDay, importCalendarDays: importCalendarDays, dateKey: dateKey,
   pushNotice: pushNotice, watchMyNotices: watchMyNotices, watchScopeNotices: watchScopeNotices,
-  pushSupport: pushSupport, subscribePush: subscribePush,
+  pushSupport: pushSupport, syncPush: syncPush, setIconBadge: setIconBadge, subscribePush: subscribePush,
   unsubscribePush: unsubscribePush, pushStatus: pushStatus,
   sendPush: sendPush, getSubs: getSubs, PUSH_ENDPOINT: PUSH_ENDPOINT,
   markNoticeRead: markNoticeRead, markAllNoticesRead: markAllNoticesRead,
-  dayOvertimeHours: dayOvertimeHours,
+  dayOvertimeHours: dayOvertimeHours, monthlyOvertimeHours: monthlyOvertimeHours,
   submitLeave: submitLeave, reviewLeave: reviewLeave, cancelLeave: cancelLeave,
   checkLeaveLimit: checkLeaveLimit, myLeavesForLimit: myLeavesForLimit,
   proxyCandidates: proxyCandidates, respondProxy: respondProxy,

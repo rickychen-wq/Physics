@@ -287,7 +287,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
 .kv b{font-weight:600;word-break:break-all}
 
 </style>
-<link rel="stylesheet" href="premium.css?v=5">
+<link rel="stylesheet" href="premium.css?v=6">
 <link rel="stylesheet" href="guide.css?v=1">
 </head>
 <body class="staff-page">
@@ -533,7 +533,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
 
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="shared.js?v=7.2.2"></script>
+<script src="shared.js?v=7.3.0"></script>
 <script>
 if(!window.TPS){
   document.body.innerHTML =
@@ -573,6 +573,7 @@ el('#gBtn').onclick = function(){
   el(i).addEventListener('keydown', function(e){ if(e.key==='Enter') el('#gBtn').click(); });
 });
 el('#outBtn').onclick = function(){
+  T.setIconBadge(0);
   T.logout().then(function(){
     S.unsub.forEach(function(f){ f(); }); S.unsub = [];
     el('#app').classList.add('hide');
@@ -613,6 +614,8 @@ function enter(u){
   S.unsub.push(T.watchTodayLeaves(function(l){ S.officeLeaves = l; renderOfficeToday(); }));
   T.loadCalendar().then(function(){ drawCal(); autoLeave(); });
   S.unsub.push(T.watchProxyRequests(function(l){ S.proxies = l; renderProxies(); }));
+  /* 之前開過通知的話，把這台的訂閱跟資料庫對齊（手機換訂閱、舊格式都會自動補好） */
+  T.syncPush(u.email, u.name);
   T.proxyCandidates().then(function(list){
     el('#prxN').innerHTML = list.length
       ? '<option value="">請選擇代理人</option>' + list.map(function(a){
@@ -689,6 +692,7 @@ function renderProxies(){
 /* ---------- 通知 ---------- */
 function renderNotis(){
   var unread = S.notis.filter(function(n){ return !n.read; }).length + S.proxies.length;
+  T.setIconBadge(unread);   // App 圖示右上角的紅色數字跟這裡同步
   var tb = document.querySelector('.tabbar button[data-p="Noti"]');
   var old = tb.querySelector('.nb'); if(old) old.remove();
   if(unread){ var s2=document.createElement('span'); s2.className='nb'; s2.textContent=unread; tb.appendChild(s2); }
@@ -1175,7 +1179,7 @@ function renderPush(){
     return;
   }
   btn.disabled = false;
-  T.pushStatus().then(function(p){
+  T.pushStatus(T.currentUser().email).then(function(p){
     if(p.on){
       st.innerHTML = '手機通知<b>已開啟</b>。會收到自己的審核結果、代理請求與同事出勤動態。';
       st.style.color = 'var(--ok)';
@@ -1191,11 +1195,11 @@ function renderPush(){
 el('#pushBtn').onclick = function(){
   var btn = el('#pushBtn');
   btn.disabled = true;
-  T.pushStatus().then(function(p){
+  var u = T.currentUser();
+  T.pushStatus(u.email).then(function(p){
     if(p.on){
-      return T.unsubscribePush().then(function(){ toast('已關閉手機通知','success'); });
+      return T.unsubscribePush(u.email).then(function(){ toast('已關閉手機通知','success'); });
     }
-    var u = T.currentUser();
     return T.subscribePush(u.email, u.name).then(function(){
       toast('手機通知已開啟','success');
       return T.sendPush(u.email, '通知已開啟 🔔',
@@ -1205,6 +1209,21 @@ el('#pushBtn').onclick = function(){
     .then(function(){ btn.disabled = false; renderPush(); });
 };
 
+
+/* ---------- App 從背景回來 ----------
+   手機上的主畫面 App 常常好幾天沒真的關掉。回來時如果已經跨日／跨月，
+   「今天」「本月」的數字要重算；角標也重新校正一次。 */
+var LAST_DAY = new Date().toDateString();
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState !== 'visible' || !T.currentUser()) return;
+  renderNotis();
+  var today = new Date();
+  if(today.toDateString() === LAST_DAY) return;
+  LAST_DAY = today.toDateString();
+  THIS_MONTH = today.getFullYear() + '-' + String(today.getMonth()+1).padStart(2,'0');
+  el('#moLabel').textContent = '本月（' + THIS_MONTH.replace('-',' 年 ') + ' 月）';
+  paintMonth(); renderOfficeToday();
+});
 </script>
 <script src="guide.js?v=1"></script>
 <script>

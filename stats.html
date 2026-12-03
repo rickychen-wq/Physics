@@ -304,7 +304,7 @@ td .cellv{display:inline-block;min-width:34px;padding:5px 8px;border-radius:7px}
 .activity .body{font-size:13px;color:var(--dim);margin-top:4px;line-height:1.65}
 
 </style>
-<link rel="stylesheet" href="premium.css?v=5">
+<link rel="stylesheet" href="premium.css?v=6">
 <link rel="stylesheet" href="guide.css?v=1">
 </head>
 <body class="stats-page">
@@ -517,7 +517,7 @@ td .cellv{display:inline-block;min-width:34px;padding:5px 8px;border-radius:7px}
 
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-<script src="shared.js?v=7.2.2"></script>
+<script src="shared.js?v=7.3.0"></script>
 <script>
 if(!window.TPS){
   document.body.innerHTML =
@@ -562,6 +562,9 @@ el('#gPw').addEventListener('keydown', function(e){ if(e.key==='Enter') el('#gBt
 function enter(){
   el('#gate').classList.add('hide');
   el('#app').classList.remove('hide');
+  /* 檢視台大家共用一組「已讀」，所以角標以這台裝置為準：打開就算看過 */
+  T.setIconBadge(0);
+  if(notiState().on) T.syncPush('stats','檢視者');
   try { if(sessionStorage.getItem(LV2_KEY) === String(S.statsLv2Epoch)) unlock(true); }
   catch(e){ console.warn('[stats] 讀取記帳解鎖狀態失敗', e); }
   loadAll();
@@ -577,6 +580,7 @@ function unlock(on){
   Array.prototype.forEach.call(document.querySelectorAll('.lv2'), function(b){
     b.classList.toggle('hide', !on);
   });
+  if(typeof navEdges === 'function') navEdges();
   try { on ? sessionStorage.setItem(LV2_KEY,String(S.statsLv2Epoch)) : sessionStorage.removeItem(LV2_KEY); }
   catch(e){ console.warn('[stats] 寫入記帳解鎖狀態失敗', e); }
   if(!on && S.page !== 'Cal' && S.page !== 'Noti') go('Cal');
@@ -636,6 +640,10 @@ function go(p){
   S.page = p;
   Array.prototype.forEach.call(document.querySelectorAll('#nav button'), function(b){
     b.setAttribute('aria-selected', b.dataset.p === p);
+    /* 手機上分頁列放不下時，選到的分頁自動捲進畫面 */
+    if(b.dataset.p === p && b.scrollIntoView){
+      try { b.scrollIntoView({ block:'nearest', inline:'nearest', behavior:'smooth' }); } catch(e){}
+    }
   });
   ['Cal','Sum','Bal','Ot','Mon','Det','Noti'].forEach(function(x){
     el('#p'+x).classList.toggle('hide', x !== p);
@@ -1192,7 +1200,7 @@ function renderNoti(){
     box.style.color = 'var(--warn)';
     el('#notiBtn').textContent = '輸入新密碼重新開啟';
     /* 密碼換過了，把這台的訂閱也真的退掉，避免還在背景收通知 */
-    T.unsubscribePush();
+    T.unsubscribePush('stats');
   } else {
     box.innerHTML = '這台裝置目前<b>沒有</b>開啟通知。';
     box.style.color = 'var(--dim)';
@@ -1203,7 +1211,7 @@ el('#notiBtn').onclick = function(){
   var st = notiState();
   if(st.on){
     try { localStorage.removeItem(NOTI_KEY); } catch(e){ console.warn('[stats]', e); }
-    T.unsubscribePush().then(function(){ toast('已關閉通知','success'); renderNoti(); });
+    T.unsubscribePush('stats').then(function(){ toast('已關閉通知','success'); renderNoti(); });
     return;
   }
   var pw = prompt('請輸入目前的檢視密碼以開啟通知');
@@ -1542,6 +1550,28 @@ function renderMonth(){
   });
 }
 
+
+/* ---------- 分頁列左右還有東西時，邊緣淡出提示可以滑 ---------- */
+function navEdges(){
+  var n = el('#nav'); if(!n) return;
+  var max = n.scrollWidth - n.clientWidth;
+  n.classList.toggle('more-r', n.scrollLeft < max - 4);
+  n.classList.toggle('more-l', n.scrollLeft > 4);
+}
+el('#nav').addEventListener('scroll', navEdges, { passive:true });
+window.addEventListener('resize', navEdges);
+navEdges();
+
+/* App 從背景回來：清角標；跨日就重算「今天」和近期請假 */
+var LAST_DAY = new Date().toDateString();
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState !== 'visible' || el('#app').classList.contains('hide')) return;
+  T.setIconBadge(0);
+  var today = new Date().toDateString();
+  if(today === LAST_DAY) return;
+  LAST_DAY = today;
+  if(S.loaded) renderAll();
+});
 </script>
 <script src="guide.js?v=1"></script>
 <script>
