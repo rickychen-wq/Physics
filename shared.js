@@ -7,7 +7,7 @@
 window.TPS = (function () {
 'use strict';
 
-var SHARED_VERSION = '7.3.1';
+var SHARED_VERSION = '7.3.2';
 
 /* ---------- 0. Firebase ---------- */
 var firebaseConfig = {
@@ -148,12 +148,12 @@ var OT_RULES = { minHours:1, weekdayDailyCap:4, monthlyCap:46, dispatchMultiplie
  * 核派加班的補休加給（實得補休 = 時數 + 加給）。
  * ─ 平日核派：時數 × 2
  * ─ 週末（非工作日）核派，不到 4 小時：時數 × 2（例：3 → 6）
- * ─ 週末核派，滿 4 小時（含）以上：一律算 7 小時（例：4、5、6 → 7）
+ * ─ 週末核派，滿 4 小時（含）以上：一律算 7 小時再加倍 = 14 小時（例：4、5、6 → 14）
  */
 function dispatchBonus(hours, offDay) {
   var h = roundHalf(hours || 0);
   if (offDay && h >= OT_RULES.weekendDispatchMinHours)
-    return roundHalf(Math.max(OT_RULES.weekendDispatchCredit, h) - h);
+    return roundHalf(Math.max(OT_RULES.weekendDispatchCredit, h) * OT_RULES.dispatchMultiplier - h);
   return roundHalf(h * (OT_RULES.dispatchMultiplier - 1));
 }
 function isOffDayOT(o) {

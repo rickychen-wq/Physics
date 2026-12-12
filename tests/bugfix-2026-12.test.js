@@ -292,18 +292,18 @@ const H = (pw) => crypto.createHash('sha256').update('tps.ps-taiwan.2026|' + pw)
     assert.ok(n && n.title === '有撤銷申請');
   }
 
-  /* ---- 9. 週末核派：滿 4 小時一律算 7 小時；不到 4 小時、平日仍加倍 ---- */
+  /* ---- 9. 週末核派：滿 4 小時一律算 7 × 2 = 14 小時；不到 4 小時、平日仍加倍 ---- */
   {
     const { T, store, TS } = load();
     const cases = [
       // [時數, 週末?, 預期補休入帳]
-      [3, true, 6], [3.5, true, 7], [4, true, 7], [5, true, 7], [6.5, true, 7], [7, true, 7],
+      [3, true, 6], [3.5, true, 7], [4, true, 14], [5, true, 14], [6.5, true, 14], [7, true, 14],
       [2, false, 4], [4, false, 8]
     ];
     for (const [h, off, want] of cases) {
       assert.equal(h + T.dispatchBonus(h, off), want, `${off ? '週末' : '平日'} ${h} 小時`);
     }
-    // 走一次完整審核：週末 5 小時核派 → 補休 +7
+    // 走一次完整審核：週末 5 小時核派 → 補休 +14
     const em = 'office@ps-taiwan.org';
     store.accounts = { [em]: { name: '甲', term: 1, active: true } };
     store.balances = { [em]: { compCurrent: 2 } };
@@ -311,13 +311,13 @@ const H = (pw) => crypto.createHash('sha256').update('tps.ps-taiwan.2026|' + pw)
       date: TS.fromDate(new Date(2026, 11, 12)) } };
     T.adminLogin('0423');
     await T.reviewOvertime('O1', 'approved', '', { isDispatch: true });
-    assert.equal(store.overtimeRequests.O1.bonusHours, 2);
-    assert.equal(store.balances[em].compCurrent, 9);
+    assert.equal(store.overtimeRequests.O1.bonusHours, 9);
+    assert.equal(store.balances[em].compCurrent, 16);
     // 沒勾核派就照實際時數
     store.overtimeRequests.O2 = { email: em, name: '甲', term: 1, hours: 5, isWeekend: true, status: 'pending',
       date: TS.fromDate(new Date(2026, 11, 13)) };
     await T.reviewOvertime('O2', 'approved', '', { isDispatch: false });
-    assert.equal(store.balances[em].compCurrent, 14);
+    assert.equal(store.balances[em].compCurrent, 21);
   }
 
   console.log('bugfix 2026-12 tests passed');

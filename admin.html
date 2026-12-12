@@ -575,7 +575,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="calendar-data.js"></script>
-<script src="shared.js?v=7.3.1"></script>
+<script src="shared.js?v=7.3.2"></script>
 <script>
 if(!window.TPS){
   document.body.innerHTML =
@@ -1151,7 +1151,7 @@ function renderOts(list){
       var off = typeof o.isWeekend === 'boolean' ? o.isWeekend : !T.isWorkingDay(T.toDate(o.date));
       var gain = roundHalf(o.hours + T.dispatchBonus(o.hours, off));
       var rule = off && o.hours >= T.OT_RULES.weekendDispatchMinHours
-        ? '週末核派滿 ' + T.OT_RULES.weekendDispatchMinHours + ' 小時，算 ' + T.OT_RULES.weekendDispatchCredit + ' 小時'
+        ? '週末核派滿 ' + T.OT_RULES.weekendDispatchMinHours + ' 小時，算 ' + T.OT_RULES.weekendDispatchCredit + ' 小時 × 2'
         : o.hours + ' × 2';
       pv.textContent = '核准後補休 +' + gain + ' 小時（' + rule + '）';
     }
