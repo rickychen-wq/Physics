@@ -7,7 +7,7 @@
 window.TPS = (function () {
 'use strict';
 
-var SHARED_VERSION = '7.3.0';
+var SHARED_VERSION = '7.3.1';
 
 /* ---------- 0. Firebase ---------- */
 var firebaseConfig = {
@@ -141,7 +141,24 @@ var OT_REASON_MIN = 10;
    ─ 工作日一天最多 4 小時
    ─ 一個月總時數不得超過 46（以實際時數計，不含核派加倍的部分）
    ─ 核派加班補休加倍，由秘書長審核時決定 */
-var OT_RULES = { minHours:1, weekdayDailyCap:4, monthlyCap:46, dispatchMultiplier:2 };
+var OT_RULES = { minHours:1, weekdayDailyCap:4, monthlyCap:46, dispatchMultiplier:2,
+                 weekendDispatchMinHours:4, weekendDispatchCredit:7 };
+
+/**
+ * 核派加班的補休加給（實得補休 = 時數 + 加給）。
+ * ─ 平日核派：時數 × 2
+ * ─ 週末（非工作日）核派，不到 4 小時：時數 × 2（例：3 → 6）
+ * ─ 週末核派，滿 4 小時（含）以上：一律算 7 小時（例：4、5、6 → 7）
+ */
+function dispatchBonus(hours, offDay) {
+  var h = roundHalf(hours || 0);
+  if (offDay && h >= OT_RULES.weekendDispatchMinHours)
+    return roundHalf(Math.max(OT_RULES.weekendDispatchCredit, h) - h);
+  return roundHalf(h * (OT_RULES.dispatchMultiplier - 1));
+}
+function isOffDayOT(o) {
+  return typeof o.isWeekend === 'boolean' ? o.isWeekend : !isWorkingDay(toDate(o.date));
+}
 function leaveTypeLabel(id) {
   for (var i = 0; i < LEAVE_TYPES.length; i++)
     if (LEAVE_TYPES[i].id === id) return LEAVE_TYPES[i].label;
@@ -1491,7 +1508,7 @@ function dayOvertimeHours(email, dk, term) {
 
 /**
  * 審核加班。
- * @param opt.isDispatch 是否為核派加班 → 補休加倍（由秘書長決定，秘書不能自己勾）
+ * @param opt.isDispatch 是否為核派加班（由秘書長決定，秘書不能自己勾）；補休怎麼算見 dispatchBonus
  */
 function reviewOvertime(otId, decision, adminNote, opt) {
   if (!isAdmin()) return Promise.reject(new Error('只有秘書長可以審核'));
@@ -1509,7 +1526,7 @@ function reviewOvertime(otId, decision, adminNote, opt) {
       };
       if (decision !== STATUS.APPROVED) { tx.update(ref, withKey(stamp)); return; }
       var dispatch = !!opt.isDispatch;
-      var bonus = dispatch ? roundHalf(O.hours * (OT_RULES.dispatchMultiplier - 1)) : 0;
+      var bonus = dispatch ? dispatchBonus(O.hours, isOffDayOT(O)) : 0;
       stamp.isDispatch = dispatch;
       stamp.bonusHours = bonus;
       var balRef = db.collection(COL.balances).doc(O.email);
@@ -1754,9 +1771,7 @@ function editRecord(kind, id, patch) {
       N.ym = ym(d);
       N.dateKey = dateKey(d);
       N.isWeekend = !isWorkingDay(d);
-      N.bonusHours = N.isDispatch
-        ? roundHalf(N.hours * (OT_RULES.dispatchMultiplier - 1))
-        : 0;
+      N.bonusHours = N.isDispatch ? dispatchBonus(N.hours, N.isWeekend) : 0;
     }
     N.updatedAt = serverTimestamp();
     N.editedBy = currentUser().name;
@@ -2434,7 +2449,7 @@ return {
   checkCarryExpiry: checkCarryExpiry, checkAllExpiry: checkAllExpiry,
   listSettlements: listSettlements, markSettlementPaid: markSettlementPaid,
   grantAnnual: grantAnnual, autoGrantIfDue: autoGrantIfDue, autoGrantAll: autoGrantAll,
-  OT_RULES: OT_RULES, validateOvertime: validateOvertime,
+  OT_RULES: OT_RULES, validateOvertime: validateOvertime, dispatchBonus: dispatchBonus,
   loadCalendar: loadCalendar, calendarReady: calendarReady, dayType: dayType,
   isWorkingDay: isWorkingDay, listCalendar: listCalendar,
   setCalendarDay: setCalendarDay, deleteCalendarDay: deleteCalendarDay, importCalendarDays: importCalendarDays, dateKey: dateKey,

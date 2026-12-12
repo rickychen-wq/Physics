@@ -476,7 +476,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
       <div id="payList"><div class="empty">載入中…</div></div>
     </section>
     <section class="card">
-      <div class="chd"><h2>加班統計</h2><div class="note">含核派加班加倍後的補休時數。</div></div>
+      <div class="chd"><h2>加班統計</h2><div class="note">含核派加班加給後的補休時數。</div></div>
       <div id="payOt"><div class="empty">載入中…</div></div>
     </section>
   </div>
@@ -575,7 +575,7 @@ label.lb{display:block;font-size:12.5px;color:var(--dim);margin-bottom:7px}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="calendar-data.js"></script>
-<script src="shared.js?v=7.3.0"></script>
+<script src="shared.js?v=7.3.1"></script>
 <script>
 if(!window.TPS){
   document.body.innerHTML =
@@ -799,7 +799,7 @@ function loadPay(){
         (cnt
           ? '<div class="mtypes">' +
             '<div class="mt"><div class="k">實際加班</div><div class="v">' + hrs + '<small>小時</small></div></div>' +
-            '<div class="mt' + (bonus?'':' z') + '"><div class="k">核派加倍</div><div class="v">+' + bonus + '<small>小時</small></div></div>' +
+            '<div class="mt' + (bonus?'':' z') + '"><div class="k">核派加給</div><div class="v">+' + bonus + '<small>小時</small></div></div>' +
             '<div class="mt"><div class="k">補休入帳</div><div class="v">' + roundHalf(hrs+bonus) + '<small>小時</small></div></div>' +
             '<div class="mt"><div class="k">筆數</div><div class="v">' + cnt + '<small>筆</small></div></div>' +
             '</div>'
@@ -1136,7 +1136,7 @@ function renderOts(list){
       '<div class="inn" data-otsum="' + esc(o.email) + '|' + (o.term || 1) + '|' + esc(o.ym || T.ym(o.date)) +
         '" data-oth="' + o.hours + '">計算中…</div>' +
       '<div class="bonus"><label class="sw2"><input type="checkbox" id="dp_' + o.id + '"' +
-        (o.isWeekend ? ' checked' : '') + '>這是核派加班（補休加倍）</label></div>' +
+        (o.isWeekend ? ' checked' : '') + '>這是核派加班</label></div>' +
       '<div class="im" id="dpv_' + o.id + '"></div>';
     d.appendChild(actions(
       function(n){
@@ -1147,9 +1147,13 @@ function renderOts(list){
     box.appendChild(d);
     var cb = el('#dp_' + o.id), pv = el('#dpv_' + o.id);
     function upd(){
-      pv.textContent = cb.checked
-        ? '核准後補休 +' + roundHalf(o.hours * 2) + ' 小時（' + o.hours + ' × 2）'
-        : '核准後補休 +' + o.hours + ' 小時';
+      if(!cb.checked){ pv.textContent = '核准後補休 +' + o.hours + ' 小時'; return; }
+      var off = typeof o.isWeekend === 'boolean' ? o.isWeekend : !T.isWorkingDay(T.toDate(o.date));
+      var gain = roundHalf(o.hours + T.dispatchBonus(o.hours, off));
+      var rule = off && o.hours >= T.OT_RULES.weekendDispatchMinHours
+        ? '週末核派滿 ' + T.OT_RULES.weekendDispatchMinHours + ' 小時，算 ' + T.OT_RULES.weekendDispatchCredit + ' 小時'
+        : o.hours + ' × 2';
+      pv.textContent = '核准後補休 +' + gain + ' 小時（' + rule + '）';
     }
     cb.onchange = upd; upd();
   });
